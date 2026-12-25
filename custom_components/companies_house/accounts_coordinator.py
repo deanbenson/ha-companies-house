@@ -507,9 +507,7 @@ class AccountsSignsReread:
         """Return the companies whose stored accounts are still to be re-read."""
         done = self.runtime.store.accounts_signs_reread
         return [
-            c
-            for c in self.runtime.companies.values()
-            if c.company_number not in done
+            c for c in self.runtime.companies.values() if c.company_number not in done
         ]
 
     @callback
@@ -532,7 +530,7 @@ class AccountsSignsReread:
         for company in self.pending():
             try:
                 finished = await self._reread_company(company)
-            except Exception:
+            except Exception:  # noqa: BLE001 - one company must not stop the rest
                 LOGGER.exception(
                     "%s: silent accounts re-read failed", company.company_number
                 )
@@ -554,13 +552,19 @@ class AccountsSignsReread:
             # Nothing stored yet, or a read is still queued: the ordinary
             # read uses the fixed reader, and this waits until it has landed
             # so the two never write the same years at once.
-            return history is not None and history.checked and not coordinator.wants_reading
+            return (
+                history is not None
+                and history.checked
+                and not coordinator.wants_reading
+            )
         years = list(history.years)
         changed = False
         for index, year in enumerate(years):
             if not year.is_read or not year.document_id or year.paper_filed:
                 continue
-            fresh = await coordinator._read_year(year, Priority.SCHEDULED)
+            fresh = await coordinator._read_year(  # noqa: SLF001
+                year, Priority.SCHEDULED
+            )
             if not fresh.is_read:
                 return False
             if fresh.figures != year.figures:
@@ -592,7 +596,7 @@ class AccountsSignsReread:
                 change["payload"] = corrected
                 logged_changed = True
         if changed:
-            coordinator._import_statistics(result)
+            coordinator._import_statistics(result)  # noqa: SLF001
             company.recompute_risk(announce=False)
             coordinator.async_update_listeners()
         if changed or logged_changed:
@@ -736,8 +740,8 @@ __all__ = [
     "BACKFILL_RETRY_GAP",
     "BACKFILL_START_DELAY",
     "AccountsBackfill",
-    "AccountsSignsReread",
     "AccountsCoordinator",
+    "AccountsSignsReread",
     "async_import_accounts_statistics",
     "fill_comparatives",
     "merge_filings",

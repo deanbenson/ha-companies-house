@@ -262,7 +262,7 @@ def format_figure(metric: str, value: Decimal | float | None) -> str:
 
 def _minus_words(text: str) -> str:
     """Write a negative amount as "minus £14.3k" rather than "-£14.3k"."""
-    if text.startswith(("-", "−")):
+    if text.startswith(("-", "\u2212")):
         return "minus " + text[1:]
     return text
 
@@ -568,8 +568,8 @@ __all__ = [
     "AccountsYear",
     "Figure",
     "accounts_type_from_description",
-    "changes_for",
     "change_is_worse",
+    "changes_for",
     "describe_change_figure",
     "describe_figures",
     "figure_attributes",

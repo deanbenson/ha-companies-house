@@ -1853,8 +1853,7 @@ def test_change_wording_when_a_year_is_negative() -> None:
         == "up £15.8k from minus £14.3k"
     )
     assert (
-        describe_change_figure("net_assets", -1980, 21738)
-        == "down £23.7k from £21.7k"
+        describe_change_figure("net_assets", -1980, 21738) == "down £23.7k from £21.7k"
     )
     assert describe_change_figure("net_assets", 120, 100) == "up 20 %"
     assert describe_change_figure("cash", 10, 0) == "up from £0"
@@ -1924,9 +1923,7 @@ async def test_silent_reread_corrects_stored_signs_without_alerts(
     assert year.figure("net_assets").prior == Decimal(-14341)
 
     # Put back the figure as it was stored before the fix: brackets lost.
-    wrong = replace(
-        year.figure("net_assets"), prior=Decimal(14341)
-    )
+    wrong = replace(year.figure("net_assets"), prior=Decimal(14341))
     bad_year = replace(year, figures={**year.figures, "net_assets": wrong})
     history = AccountsHistory(
         years=[
@@ -1947,8 +1944,7 @@ async def test_silent_reread_corrects_stored_signs_without_alerts(
             change["payload"] = payload
     seen_before = list(company.state.seen_transaction_ids)
     logged_before = [
-        (c.get("at"), c.get("kind"), c.get("event_type"))
-        for c in company.state.changes
+        (c.get("at"), c.get("kind"), c.get("event_type")) for c in company.state.changes
     ]
     await entry.runtime_data.store.async_save()
 
@@ -1973,9 +1969,9 @@ async def test_silent_reread_corrects_stored_signs_without_alerts(
     entry = hass.config_entries.async_get_entry(entry.entry_id)
     assert entry is not None
     # Still the wrong stored figure until the quiet re-read runs.
-    assert _company(entry).accounts.data.latest_read.figure("net_assets").prior == Decimal(
-        14341
-    )
+    assert _company(entry).accounts.data.latest_read.figure(
+        "net_assets"
+    ).prior == Decimal(14341)
 
     freezer.tick(timedelta(seconds=91))
     async_fire_time_changed(hass)
@@ -1989,8 +1985,7 @@ async def test_silent_reread_corrects_stored_signs_without_alerts(
     assert "Net assets down 25 %+" not in flags_for(fixed.figures)
     assert company.state.seen_transaction_ids == seen_before
     assert [
-        (c.get("at"), c.get("kind"), c.get("event_type"))
-        for c in company.state.changes
+        (c.get("at"), c.get("kind"), c.get("event_type")) for c in company.state.changes
     ] == logged_before
     logged = next(
         c
@@ -2035,6 +2030,5 @@ async def test_silent_reread_corrects_stored_signs_without_alerts(
     async_fire_time_changed(hass)
     await hass.async_block_till_done(wait_background_tasks=True)
     assert not any(
-        "/document/doc-gr/content" in str(call[1])
-        for call in aioclient_mock.mock_calls
+        "/document/doc-gr/content" in str(call[1]) for call in aioclient_mock.mock_calls
     )

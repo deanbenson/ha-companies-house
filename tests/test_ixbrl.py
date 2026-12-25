@@ -572,8 +572,6 @@ def test_a_lone_bracket_is_not_evidence_of_a_minus() -> None:
 
 def test_bracketed_creditors_stay_positive() -> None:
     """Creditors in brackets are amounts owed, not negative creditors."""
-    body = END_DATE + _cell(
-        "(" + _fact("core:Creditors", "cur_end", "60,455") + ")"
-    )
+    body = END_DATE + _cell("(" + _fact("core:Creditors", "cur_end", "60,455") + ")")
     parsed = parse_accounts(_doc(body))
     assert _values(parsed, "creditors_within_one_year")[0] == Decimal(60455)

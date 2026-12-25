@@ -311,11 +311,15 @@ def parse_number(
 
 
 def _is_ix(element: ET.Element, local_name: str) -> bool:
-    namespace, local = _split_tag(element.tag) if isinstance(element.tag, str) else ("", "")
+    namespace, local = (
+        _split_tag(element.tag) if isinstance(element.tag, str) else ("", "")
+    )
     return local == local_name and namespace in IX_NAMESPACES
 
 
-def _linear(element: ET.Element, target: ET.Element, out: list[tuple[str, str]]) -> None:
+def _linear(
+    element: ET.Element, target: ET.Element, out: list[tuple[str, str]]
+) -> None:
     """List the text and cell boundaries under ``element`` in document order."""
     local = _split_tag(element.tag)[1] if isinstance(element.tag, str) else ""
     out.append(("O", local))

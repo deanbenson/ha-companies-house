@@ -41,7 +41,6 @@ from .accounts import (
     STATUS_WORDS,
     describe_change_figure,
     describe_figures,
-    format_change,
     format_figure,
     year_payload,
     year_summary,

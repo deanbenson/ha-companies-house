@@ -20,7 +20,6 @@ from .accounts import (
     describe_change_figure,
     describe_figures,
     flags_for,
-    format_change,
     format_figure,
     history_summary,
     percent_change,
@@ -917,9 +916,7 @@ def _accounts_card(company: CompanyRuntime) -> JsonDict | None:
             for metric in METRICS
             if latest["figures"][metric]["change_percent"] is not None
         },
-        "priors": {
-            metric: latest["figures"][metric]["prior"] for metric in METRICS
-        },
+        "priors": {metric: latest["figures"][metric]["prior"] for metric in METRICS},
         "flags": latest["flags"],
         "link": _document_link(company.company_number, latest["transaction_id"]),
     }
