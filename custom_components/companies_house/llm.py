@@ -39,6 +39,7 @@ from .accounts import (
     METRIC_NAMES,
     METRICS,
     STATUS_WORDS,
+    describe_change_figure,
     describe_figures,
     format_change,
     format_figure,
@@ -395,7 +396,9 @@ def _accounts_answer(company: CompanyRuntime) -> JsonDict | None:
                 "prior": format_figure(metric, figure["prior"])
                 if figure["prior"] is not None
                 else "",
-                "change": format_change(figure["change_percent"]),
+                "change": describe_change_figure(
+                    metric, figure["value"], figure["prior"]
+                ),
                 "change_percent": figure["change_percent"],
             }
         )
@@ -542,6 +545,7 @@ def _company_summary(
             {
                 "figures": accounts["figures"],
                 "changes": accounts["changes"],
+                "priors": accounts.get("priors"),
                 "flags": accounts["flags"],
                 "accounts_type_words": accounts["accounts_type"],
             }

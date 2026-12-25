@@ -688,7 +688,7 @@ class CompanyRuntime(_Runtime):
         ]
 
     @callback
-    def recompute_risk(self) -> None:
+    def recompute_risk(self, *, announce: bool = True) -> None:
         """Re-rate the company from the data on hand.
 
         Called after every refresh that lands once the company is live, and
@@ -738,7 +738,12 @@ class CompanyRuntime(_Runtime):
             self.state.risk_score = result.score
             self.state.risk_version = SCORING_VERSION
             self.store.save()
-            if old_band is not None and same_table and result.band != old_band:
+            if (
+                announce
+                and old_band is not None
+                and same_table
+                and result.band != old_band
+            ):
                 self.dispatch(
                     ChangeEvent(
                         "status",

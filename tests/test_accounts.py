@@ -351,6 +351,7 @@ async def test_sensors_show_the_latest_figures(
         "value": 13784,
         "prior": 16600,
         "change_percent": -17.0,
+        "change": "down 17 %",
         "status": "ok",
     }
     assert attrs["figures"]["cash"]["change_percent"] == 61.4
@@ -1356,11 +1357,11 @@ async def test_report_has_an_accounts_section(
     assert change["message"].startswith(
         "Full accounts to 31 Dec 2025: Turnover £13.8k (down 17 %), "
         "profit before tax £2.6k (down 51.3 %), profit after tax £1.8k (down 66.1 %), "
-        "cash £13.6k (up 61.4 %), net assets -£1k (up 64.2 %), "
+        "cash £13.6k (up 61.4 %), net assets -£1k (up £1.8k from minus £2.9k), "
         "creditors due within a year £186k (up 0.9 %), "
     )
     assert change["message"].endswith(
-        "0 employees. Net liabilities. Creditors exceed cash and debtors."
+        "0 employees (unchanged). Net liabilities. Creditors exceed cash and debtors."
     )
     assert change["links"][0]["text"] == "Accounts filed"
     assert change["score"] == 6
@@ -1841,3 +1842,199 @@ def test_figures_round_trip_through_storage() -> None:
     )
     assert broken.years[0].figure("cash").value is None
     assert broken.years[0].figure("cash").prior is None
+
+
+def test_change_wording_when_a_year_is_negative() -> None:
+    """A move that touches a negative year is given in pounds, never a percentage."""
+    from custom_components.companies_house.accounts import describe_change_figure
+
+    assert (
+        describe_change_figure("net_assets", 1439, -14341)
+        == "up £15.8k from minus £14.3k"
+    )
+    assert (
+        describe_change_figure("net_assets", -1980, 21738)
+        == "down £23.7k from £21.7k"
+    )
+    assert describe_change_figure("net_assets", 120, 100) == "up 20 %"
+    assert describe_change_figure("cash", 10, 0) == "up from £0"
+    assert describe_change_figure("cash", -10, 0) == "down from £0"
+    assert describe_change_figure("cash", 0, 0) == "unchanged"
+    assert describe_change_figure("employees", 4, 0) == "up from 0"
+    text = describe_figures(
+        {
+            "figures": {"net_assets": 1439},
+            "priors": {"net_assets": -14341},
+            "changes": {"net_assets": -90.0},
+            "accounts_type_words": "micro-entity accounts",
+        }
+    )
+    assert text == "Net assets £1.4k (up £15.8k from minus £14.3k)."
+    # Logged before last year's figures were kept: the old percentage stays.
+    old = describe_figures(
+        {"figures": {"net_assets": 1439}, "changes": {"net_assets": -90.0}}
+    )
+    assert "down 90 %" in old
+
+
+def test_net_assets_flags_use_signed_figures() -> None:
+    """Coming back from net liabilities is not a fall; a deeper deficit is."""
+    recovered = {
+        "net_assets": Figure(value=Decimal(1439), prior=Decimal(-14341), status="ok")
+    }
+    assert "Net assets down 25 %+" not in flags_for(recovered)
+    deeper = {
+        "net_assets": Figure(value=Decimal(-13000), prior=Decimal(-10000), status="ok")
+    }
+    assert "Net assets down 25 %+" in flags_for(deeper)
+    eased = {
+        "net_assets": Figure(value=Decimal(-8000), prior=Decimal(-10000), status="ok")
+    }
+    assert "Net assets down 25 %+" not in flags_for(eased)
+
+
+async def test_silent_reread_corrects_stored_signs_without_alerts(
+    hass: HomeAssistant,
+    setup_entry: Callable[..., Any],
+    aioclient_mock: AiohttpClientMocker,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """Stored accounts read before the sign fix are read again, quietly."""
+    from dataclasses import replace
+
+    freezer.move_to("2026-12-25T05:00:00+00:00")
+    mock_accounts(
+        aioclient_mock,
+        items=[
+            _item(
+                "tx-gr-2026",
+                "2026-03-31",
+                "2026-12-21",
+                document_id="doc-gr",
+            )
+        ],
+        documents={"doc-gr": _ixbrl("gr_uk_2026_brackets")},
+    )
+    entry = await setup_entry([ACTIVE])
+    await run_backfill(hass, freezer)
+    company = _company(entry)
+    company.notify_instantly = True
+    year = company.accounts.data.latest_read
+    assert year is not None
+    assert year.figure("net_assets").prior == Decimal(-14341)
+
+    # Put back the figure as it was stored before the fix: brackets lost.
+    wrong = replace(
+        year.figure("net_assets"), prior=Decimal(14341)
+    )
+    bad_year = replace(year, figures={**year.figures, "net_assets": wrong})
+    history = AccountsHistory(
+        years=[
+            bad_year if y.transaction_id == year.transaction_id else y
+            for y in company.accounts.data.years
+        ],
+        checked=True,
+    )
+    company.accounts.data = history
+    company.state.snapshots["accounts"].data = history.to_storage()
+    for change in company.state.changes:
+        if change.get("kind") == "accounts" and change.get("event_type") == "read":
+            payload = dict(change["payload"])
+            payload["figures"] = {**payload["figures"], "net_assets": 1439}
+            payload.pop("priors", None)
+            payload["changes"] = {**payload.get("changes", {}), "net_assets": -90.0}
+            payload["flags"] = ["Net assets down 25 %+"]
+            change["payload"] = payload
+    seen_before = list(company.state.seen_transaction_ids)
+    logged_before = [
+        (c.get("at"), c.get("kind"), c.get("event_type"))
+        for c in company.state.changes
+    ]
+    await entry.runtime_data.store.async_save()
+
+    aioclient_mock.clear_requests()
+    mock_company(aioclient_mock, ACTIVE)
+    mock_accounts(
+        aioclient_mock,
+        items=[
+            _item(
+                "tx-gr-2026",
+                "2026-03-31",
+                "2026-12-21",
+                document_id="doc-gr",
+            )
+        ],
+        documents={"doc-gr": _ixbrl("gr_uk_2026_brackets")},
+    )
+    alerts = async_capture_events(hass, EVENT_COMPANIES_HOUSE_ALERT)
+    changes = async_capture_events(hass, EVENT_COMPANIES_HOUSE)
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    entry = hass.config_entries.async_get_entry(entry.entry_id)
+    assert entry is not None
+    # Still the wrong stored figure until the quiet re-read runs.
+    assert _company(entry).accounts.data.latest_read.figure("net_assets").prior == Decimal(
+        14341
+    )
+
+    freezer.tick(timedelta(seconds=91))
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    company = _company(entry)
+    fixed = company.accounts.data.latest_read
+    assert fixed is not None
+    assert fixed.figure("net_assets").value == Decimal(1439)
+    assert fixed.figure("net_assets").prior == Decimal(-14341)
+    assert "Net assets down 25 %+" not in flags_for(fixed.figures)
+    assert company.state.seen_transaction_ids == seen_before
+    assert [
+        (c.get("at"), c.get("kind"), c.get("event_type"))
+        for c in company.state.changes
+    ] == logged_before
+    logged = next(
+        c
+        for c in company.state.changes
+        if c.get("kind") == "accounts" and c.get("event_type") == "read"
+    )
+    assert logged["payload"]["priors"]["net_assets"] == -14341
+    assert "Net assets down 25 %+" not in logged["payload"]["flags"]
+    _title, message, _link = describe_change(
+        "accounts",
+        "read",
+        logged["payload"],
+        subject="GR UK PROPERTY LTD",
+        number=ACTIVE,
+    )
+    assert "up £15.8k from minus £14.3k" in message
+    assert "down 90 %" not in message
+    assert alerts == []
+    assert [e for e in changes if e.data.get("kind") == "accounts"] == []
+    assert [e for e in changes if e.data.get("event_type") == "risk-changed"] == []
+    assert ACTIVE in entry.runtime_data.store.accounts_signs_reread
+
+    # A later reload does not read the documents again.
+    await entry.runtime_data.store.async_save()
+    aioclient_mock.clear_requests()
+    mock_company(aioclient_mock, ACTIVE)
+    mock_accounts(
+        aioclient_mock,
+        items=[
+            _item(
+                "tx-gr-2026",
+                "2026-03-31",
+                "2026-12-21",
+                document_id="doc-gr",
+            )
+        ],
+        documents={"doc-gr": _ixbrl("gr_uk_2026_brackets")},
+    )
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    freezer.tick(timedelta(seconds=91))
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert not any(
+        "/document/doc-gr/content" in str(call[1])
+        for call in aioclient_mock.mock_calls
+    )

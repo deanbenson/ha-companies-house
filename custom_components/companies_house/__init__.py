@@ -20,7 +20,11 @@ from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.util import dt as dt_util
 
-from .accounts_coordinator import ANNOUNCE_WINDOW, AccountsBackfill
+from .accounts_coordinator import (
+    ANNOUNCE_WINDOW,
+    AccountsBackfill,
+    AccountsSignsReread,
+)
 from .api import CompaniesHouseClient
 from .connections import ConnectionsCoordinator
 from .const import (
@@ -79,6 +83,8 @@ class CompaniesHouseRuntimeData:
     account: AccountCoordinator
     # Reads filed accounts for the companies one at a time, after setup.
     accounts_backfill: AccountsBackfill
+    # Reads stored accounts again once, quietly, after the sign fix.
+    accounts_signs_reread: AccountsSignsReread
     service_device_id: str = ""
     # The connections map (who sits with whom, who owns what) on the service device.
     connections: ConnectionsCoordinator | None = None
@@ -122,9 +128,11 @@ async def async_setup_entry(
             lambda: list(entry.runtime_data.officers.values()),
         ),
         accounts_backfill=AccountsBackfill(hass, entry),
+        accounts_signs_reread=AccountsSignsReread(hass, entry),
     )
     entry.runtime_data = runtime
     entry.async_on_unload(runtime.accounts_backfill.async_shutdown)
+    entry.async_on_unload(runtime.accounts_signs_reread.async_shutdown)
 
     # The service device must exist before company devices point at it.
     device_registry = dr.async_get(hass)
@@ -156,6 +164,7 @@ async def async_setup_entry(
     for officer in runtime.officers.values():
         officer.mark_ready()
     runtime.connections.async_start()
+    runtime.accounts_signs_reread.schedule()
     runtime.snapshot = _subentry_snapshot(entry)
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
     LOGGER.debug(

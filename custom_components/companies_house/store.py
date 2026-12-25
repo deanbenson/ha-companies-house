@@ -232,6 +232,9 @@ class ChangeStore:
         )
         self.companies: dict[str, CompanyState] = {}
         self.officers: dict[str, OfficerState] = {}
+        # Companies whose stored accounts were read again after the sign fix
+        # (brackets printed outside the tag), so it is done once per company.
+        self.accounts_signs_reread: set[str] = set()
         self.loaded = False
 
     async def async_load(self) -> None:
@@ -252,6 +255,9 @@ class ChangeStore:
                     for k, v in officers.items()
                     if isinstance(v, dict)
                 }
+            done = data.get("accounts_signs_reread")
+            if isinstance(done, list):
+                self.accounts_signs_reread = {str(n) for n in done}
         self.loaded = True
         LOGGER.debug(
             "Loaded %s store: %d companies, %d officers",
@@ -282,6 +288,7 @@ class ChangeStore:
         return {
             "companies": {k: v.to_dict() for k, v in self.companies.items()},
             "officers": {k: v.to_dict() for k, v in self.officers.items()},
+            "accounts_signs_reread": sorted(self.accounts_signs_reread),
         }
 
     def save(self) -> None:

@@ -496,3 +496,84 @@ def test_figure_defaults() -> None:
     assert Figure() == Figure(
         value=None, prior=None, status="not_disclosed", concept=None
     )
+
+
+# ---------------------------------------------------------------- signs
+
+
+def test_gr_uk_prior_year_brackets_outside_the_tag_are_a_minus() -> None:
+    """GR UK Property Ltd, accounts to 31 Mar 2026: last year printed (14,341)."""
+    parsed = parse_accounts(_read("gr_uk_2026_brackets"))
+    assert _values(parsed, "net_assets")[:2] == (Decimal(1439), Decimal(-14341))
+    # Creditors are printed in brackets too, but they are amounts owed.
+    assert _values(parsed, "creditors_within_one_year")[:2] == (
+        Decimal(60455),
+        Decimal(34851),
+    )
+
+
+def test_mas_body_brackets_outside_the_tag_on_both_years() -> None:
+    """MAS Body Development, accounts to 31 Mar 2026: both years in brackets."""
+    parsed = parse_accounts(_read("mas_body_2026_brackets"))
+    assert _values(parsed, "net_assets")[:2] == (Decimal(-67498), Decimal(-71689))
+    assert _values(parsed, "creditors_within_one_year")[:2] == (
+        Decimal(25388),
+        Decimal(31197),
+    )
+
+
+def _cell(inner: str) -> str:
+    return f"<table><tr><td>{inner}</td></tr></table>"
+
+
+def test_brackets_and_minuses_inside_the_tag_negate_once() -> None:
+    """Brackets or a minus inside the tag, with or without sign, negate once."""
+    assert parse_number("(1,000)", None, None, None) == Decimal(-1000)
+    assert parse_number("(1,000)", None, None, "-") == Decimal(-1000)
+    assert parse_number("-1,000", None, None, None) == Decimal(-1000)
+    assert parse_number("\u22121,000", None, None, None) == Decimal(-1000)
+    assert parse_number("\u20131,000", None, None, "-") == Decimal(-1000)
+    assert parse_number("1,000-", None, None, None) == Decimal(-1000)
+    assert parse_number("1,000", None, None, "-") == Decimal(-1000)
+
+
+def test_brackets_outside_the_tag_and_sign_do_not_double_negate() -> None:
+    """Brackets outside the tag plus sign="-" stay negative, not flipped back."""
+    body = END_DATE + _cell(
+        "(" + _fact("core:NetAssetsLiabilities", "cur_end", "14,341", sign="-") + ")"
+    )
+    parsed = parse_accounts(_doc(body))
+    assert _values(parsed, "net_assets")[0] == Decimal(-14341)
+
+
+def test_closing_bracket_in_the_next_cell_still_counts() -> None:
+    """Some layouts put the closing bracket alone in the next cell of the row."""
+    body = (
+        END_DATE
+        + "<table><tr><td>("
+        + _fact("core:NetAssetsLiabilities", "cur_end", "14,341")
+        + "</td><td>)</td></tr></table>"
+    )
+    parsed = parse_accounts(_doc(body))
+    assert _values(parsed, "net_assets")[0] == Decimal(-14341)
+
+
+def test_a_lone_bracket_is_not_evidence_of_a_minus() -> None:
+    """Only a matching pair of brackets is read as a minus."""
+    opening = END_DATE + _cell(
+        "(" + _fact("core:NetAssetsLiabilities", "cur_end", "14,341")
+    )
+    closing = END_DATE + _cell(
+        _fact("core:NetAssetsLiabilities", "cur_end", "14,341") + ")"
+    )
+    assert _values(parse_accounts(_doc(opening)), "net_assets")[0] == Decimal(14341)
+    assert _values(parse_accounts(_doc(closing)), "net_assets")[0] == Decimal(14341)
+
+
+def test_bracketed_creditors_stay_positive() -> None:
+    """Creditors in brackets are amounts owed, not negative creditors."""
+    body = END_DATE + _cell(
+        "(" + _fact("core:Creditors", "cur_end", "60,455") + ")"
+    )
+    parsed = parse_accounts(_doc(body))
+    assert _values(parsed, "creditors_within_one_year")[0] == Decimal(60455)

@@ -55,7 +55,7 @@ from .models import (
 from .store import CompanyState
 
 # Bump when the table below changes, so automations can pin a version.
-SCORING_VERSION: Final = "3"
+SCORING_VERSION: Final = "4"
 
 BAND_GREEN: Final = "green"
 BAND_AMBER: Final = "amber"
@@ -1068,19 +1068,9 @@ class _Scorer:
             else:
                 code = "E1_tiny"
             self.add(code, f"net liabilities of {format_money(hole)} at {at}")
-        fall = self._fall(year, "net_assets", NET_ASSETS_FALL)
+        fall = self._net_assets_fall(year)
         if fall is not None:
-            if net_assets is not None and net_assets < 0:
-                # Gone under water: the net liabilities line carries the
-                # figure, and a percentage of a sign change means nothing.
-                prior = self._prior(year, "net_assets")
-                was = format_money(prior) if prior is not None else "positive"
-                self.add("E2", f"net assets fell from {was} to net liabilities")
-            else:
-                self.add(
-                    "E2",
-                    f"net assets {fall} year on year ({format_money(net_assets)} at {at})",
-                )
+            self.add("E2", fall)
         fall = self._fall(year, "cash", CASH_FALL)
         if fall is not None:
             self.add("E3", f"cash {fall} year on year ({format_money(cash)} at {at})")
@@ -1145,6 +1135,41 @@ class _Scorer:
         if gap <= 0 or gap > PRIOR_YEAR_MAX_GAP_DAYS:
             return None
         return self._figure(before, metric)
+
+    def _net_assets_fall(self, year: AccountsYear) -> str | None:
+        """Describe a fall in net assets of more than a quarter, or None.
+
+        Signed figures are used throughout. A move from net liabilities back
+        to positive net assets is an improvement, never a fall. From a
+        positive last year, a fall of more than a quarter counts, and when
+        it ends in net liabilities it is written in pounds, because a
+        percentage across a sign change means nothing. From net
+        liabilities, a deficit more than a quarter deeper counts, written
+        in pounds.
+        """
+        value = self._figure(year, "net_assets")
+        prior = self._prior(year, "net_assets")
+        if value is None or prior is None or prior == 0:
+            return None
+        at = _pretty_date(year.made_up_to)
+        if prior > 0:
+            if value >= prior * (1 - NET_ASSETS_FALL):
+                return None
+            if value < 0:
+                return (
+                    f"net assets fell from {format_money(prior)} to net "
+                    f"liabilities of {format_money(abs(value))} at {at}"
+                )
+            return (
+                f"net assets {format_change(percent_change(value, prior))} "
+                f"year on year ({format_money(value)} at {at})"
+            )
+        if value <= prior * (1 + NET_ASSETS_FALL):
+            return (
+                f"net liabilities deepened from {format_money(abs(prior))} to "
+                f"{format_money(abs(value))} at {at}"
+            )
+        return None
 
     def _fall(self, year: AccountsYear, metric: str, by: Decimal) -> str | None:
         """Say how far a figure fell when it fell by more than ``by``, else None."""

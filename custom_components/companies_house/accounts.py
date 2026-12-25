@@ -260,6 +260,63 @@ def format_figure(metric: str, value: Decimal | float | None) -> str:
     return format_money(value) if metric in MONEY_METRICS else format_count(value)
 
 
+def _minus_words(text: str) -> str:
+    """Write a negative amount as "minus £14.3k" rather than "-£14.3k"."""
+    if text.startswith(("-", "−")):
+        return "minus " + text[1:]
+    return text
+
+
+def describe_change_figure(
+    metric: str,
+    value: Decimal | float | None,
+    prior: Decimal | float | None,
+) -> str:
+    """Write how a figure moved on last year.
+
+    A percentage only means something when both years are above zero. When
+    either year is negative the move is given in pounds, "up £15.8k from
+    minus £14.3k", and when last year was zero it is given as "up from £0".
+    Head counts keep the percentage, unless last year was zero.
+    """
+    if value is None or prior is None:
+        return ""
+    value = Decimal(str(value))
+    prior = Decimal(str(prior))
+    money = metric in MONEY_METRICS
+    if prior == 0:
+        if value == 0:
+            return "unchanged"
+        word = "up" if value > 0 else "down"
+        return f"{word} from £0" if money else f"{word} from 0"
+    if money and (prior < 0 or value < 0):
+        if value == prior:
+            return "unchanged"
+        word = "up" if value > prior else "down"
+        moved = format_money(abs(value - prior))
+        return f"{word} {moved} from {_minus_words(format_money(prior))}"
+    return format_change(percent_change(value, prior))
+
+
+def change_is_worse(
+    metric: str,
+    value: Decimal | float | None,
+    prior: Decimal | float | None,
+) -> bool:
+    """Return True when a figure moved the wrong way on last year.
+
+    Uses the signed figures: net assets going from minus £14.3k to £1.4k is
+    better, and a deficit that grows is worse. More creditors is worse.
+    """
+    if value is None or prior is None:
+        return False
+    value = Decimal(str(value))
+    prior = Decimal(str(prior))
+    if metric == "creditors_within_one_year":
+        return value > prior
+    return value < prior
+
+
 def format_change(percent: float | None) -> str:
     """Write a percentage change: "up 12 %", "down 8 %", "unchanged"."""
     if percent is None:
@@ -296,6 +353,21 @@ def _both(figure: Figure | None) -> tuple[Decimal, Decimal] | None:
     return figure.value, figure.prior
 
 
+def _net_assets_fell(value: Decimal, prior: Decimal) -> bool:
+    """Return True when net assets fell by a quarter or more, signs included.
+
+    From a positive last year, a fall of 25 % or more counts, including a
+    fall into net liabilities. From net liabilities, only a deeper deficit
+    counts: minus £10k to minus £13k is 30 % worse. Coming back up from net
+    liabilities, or from zero, is never a fall.
+    """
+    if prior > 0:
+        return value <= prior * Decimal("0.75")
+    if prior < 0:
+        return value <= prior * Decimal("1.25")
+    return False
+
+
 def flags_for(figures: Mapping[str, Figure]) -> list[str]:
     """Return the plain-English warnings the figures justify.
 
@@ -314,11 +386,7 @@ def flags_for(figures: Mapping[str, Figure]) -> list[str]:
         and turnover[0] <= turnover[1] * Decimal("0.8")
     ):
         flags.append("Turnover down 20 %+")
-    if (
-        (assets := _both(net_assets))
-        and assets[1] > 0
-        and assets[0] <= assets[1] * Decimal("0.75")
-    ):
+    if (assets := _both(net_assets)) and _net_assets_fell(assets[0], assets[1]):
         flags.append("Net assets down 25 %+")
     creditors = figures.get("creditors_within_one_year")
     cash_now = figures.get("cash")
@@ -368,6 +436,13 @@ def figures_payload(figures: Mapping[str, Figure]) -> dict[str, int | float | No
     }
 
 
+def priors_payload(figures: Mapping[str, Figure]) -> dict[str, int | float | None]:
+    """Return last year's figures as plain numbers, for events and attributes."""
+    return {
+        metric: plain_number(figures.get(metric, Figure()).prior) for metric in METRICS
+    }
+
+
 def year_payload(year: AccountsYear) -> JsonDict:
     """Return the payload of an ``accounts`` / ``read`` change event."""
     return {
@@ -381,6 +456,7 @@ def year_payload(year: AccountsYear) -> JsonDict:
         "dormant": year.dormant,
         "source": year.source,
         "figures": figures_payload(year.figures),
+        "priors": priors_payload(year.figures),
         "changes": changes_for(year.figures),
         "flags": flags_for(year.figures),
     }
@@ -395,6 +471,7 @@ def figure_attributes(year: AccountsYear) -> dict[str, JsonDict]:
             "value": plain_number(figure.value),
             "prior": plain_number(figure.prior),
             "change_percent": percent_change(figure.value, figure.prior),
+            "change": describe_change_figure(metric, figure.value, figure.prior),
             "status": year.figure_status_words(metric),
         }
     return out
@@ -408,12 +485,17 @@ def describe_figures(payload: Mapping[str, Any]) -> str:
     """
     figures = payload.get("figures") or {}
     changes = payload.get("changes") or {}
+    priors = payload.get("priors")
     parts: list[str] = []
     for metric in METRICS:
         value = figures.get(metric)
         if value is None:
             continue
-        change = format_change(changes.get(metric))
+        if isinstance(priors, Mapping):
+            change = describe_change_figure(metric, value, priors.get(metric))
+        else:
+            # Events logged before last year's figures were kept alongside.
+            change = format_change(changes.get(metric))
         suffix = f" ({change})" if change else ""
         if metric == "employees":
             count = format_count(value)
@@ -487,6 +569,8 @@ __all__ = [
     "Figure",
     "accounts_type_from_description",
     "changes_for",
+    "change_is_worse",
+    "describe_change_figure",
     "describe_figures",
     "figure_attributes",
     "figures_payload",
@@ -498,6 +582,7 @@ __all__ = [
     "history_summary",
     "percent_change",
     "plain_number",
+    "priors_payload",
     "year_payload",
     "year_summary",
 ]
