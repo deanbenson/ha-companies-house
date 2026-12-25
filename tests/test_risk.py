@@ -1346,18 +1346,20 @@ def test_net_liabilities_and_creditors_beyond_cash() -> None:
     )
     result = rate(accounts=history)
     assert result.band == BAND_AMBER
-    assert result.score == POINTS["E1_mid"] + POINTS["E4"]
-    assert codes(result) == ["E1", "E4"]
+    assert result.score == 15  # 8 + 4 + 4, capped at 15
+    assert codes(result) == ["E1", "E2", "E4"]
     assert result.reasons == [
         "net liabilities of £60k at 31 Dec 2025",
+        "net liabilities deepened from £2.9k to £60k at 31 Dec 2025",
         "creditors due within a year (£186k) exceed cash (£13.6k) at 31 Dec 2025",
     ]
     assert result.reason == (
-        "Amber: net liabilities of £60k at 31 Dec 2025; creditors due within a "
+        "Amber: net liabilities of £60k at 31 Dec 2025; net liabilities deepened "
+        "from £2.9k to £60k at 31 Dec 2025; creditors due within a "
         "year (£186k) exceed cash (£13.6k) at 31 Dec 2025"
     )
     assert result.info["accounts_figures_at"] == "2025-12-31"
-    assert result.as_dict()["scoring_version"] == "3"
+    assert result.as_dict()["scoring_version"] == "4"
     # The hole's size sets the points: a few pounds is a rounding error, a
     # quarter of a million is not, and the figures alone never reach red.
     for hole, code in ((24, "E1_tiny"), (7_000, "E1_small"), (900_000, "E1_large")):
@@ -1439,7 +1441,7 @@ def test_falling_net_assets_cash_and_headcount() -> None:
     sunk = _history(_year("2025-12-31", net_assets=_figure(-100, 1000)))
     assert sorted(codes(rate(accounts=sunk))) == ["E1", "E2"]
     assert rate(accounts=sunk).reasons == [
-        "net assets fell from £1k to net liabilities",
+        "net assets fell from £1k to net liabilities of £100 at 31 Dec 2025",
         "net liabilities of £100 at 31 Dec 2025",
     ]
     # Nobody left is not "halved".

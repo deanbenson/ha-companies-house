@@ -133,6 +133,18 @@ CANDIDATES: dict[str, tuple[tuple[str, Dims], ...]] = {
     ),
 }
 
+# Liability lines that accounts print in brackets because they are deducted
+# ("Creditors: amounts falling due within one year (60,455)"), while the
+# tagged value is the positive amount owed. Brackets around these say nothing
+# about the sign, so they are never read as a minus.
+BRACKETED_BY_CONVENTION = frozenset(
+    {
+        "Creditors",
+        "CreditorsDueWithinOneYear",
+        "CurrentLiabilities",
+    }
+)
+
 # Head counts: whole people, not sums of money. One filing package tags them
 # with scale="-2" while writing the plain count ("2"), which read literally
 # would be 0.02 employees; a negative scale on a whole number is ignored.
@@ -242,6 +254,11 @@ def _format_name(value: str | None) -> str:
     return _local(value).lower()
 
 
+# Minus signs that turn up in filed accounts: hyphen-minus, Unicode minus,
+# figure dash and en dash.
+_MINUSES = "-\u2212\u2012\u2013"
+
+
 def parse_number(
     text: str, fmt: str | None, scale: str | None, sign: str | None
 ) -> Decimal | None:
@@ -249,12 +266,26 @@ def parse_number(
 
     The transformation format decides which separators to strip, then the
     value is multiplied by ten to the power of ``scale`` and negated when
-    ``sign`` is a minus. Anything that still does not parse is None.
+    ``sign`` is a minus. A minus or a pair of brackets written inside the
+    tag itself also makes the number negative, but only once: a figure that
+    carries ``sign="-"`` and is also shown in brackets stays negative, it is
+    not flipped back. Anything that still does not parse is None.
     """
-    cleaned = text.strip().strip("()").strip()
+    cleaned = text.strip()
     name = _format_name(fmt)
     if name in ZERO_FORMATS or cleaned.casefold() in ZERO_WORDS:
         return Decimal(0)
+    negative = False
+    if cleaned.startswith("(") and cleaned.endswith(")"):
+        negative = True
+        cleaned = cleaned[1:-1].strip()
+    if cleaned[:1] in _MINUSES and cleaned[:1]:
+        negative = True
+        cleaned = cleaned[1:].strip()
+    elif cleaned[-1:] in _MINUSES and cleaned[-1:]:
+        negative = True
+        cleaned = cleaned[:-1].strip()
+    cleaned = cleaned.strip("()").strip()
     for space in _SPACES:
         cleaned = cleaned.replace(space, "")
     if name in COMMA_DECIMAL_FORMATS:
@@ -274,7 +305,95 @@ def parse_number(
             return None
     if sign == "-":
         value = -value
+    if negative and value > 0:
+        value = -value
     return value
+
+
+def _is_ix(element: ET.Element, local_name: str) -> bool:
+    namespace, local = (
+        _split_tag(element.tag) if isinstance(element.tag, str) else ("", "")
+    )
+    return local == local_name and namespace in IX_NAMESPACES
+
+
+def _linear(
+    element: ET.Element, target: ET.Element, out: list[tuple[str, str]]
+) -> None:
+    """List the text and cell boundaries under ``element`` in document order."""
+    local = _split_tag(element.tag)[1] if isinstance(element.tag, str) else ""
+    out.append(("O", local))
+    if element is target:
+        out.append(("START", ""))
+    if element.text:
+        out.append(("t", element.text))
+    for child in element:
+        if not _is_ix(child, "exclude"):
+            _linear(child, target, out)
+        if child.tail:
+            out.append(("t", child.tail))
+    if element is target:
+        out.append(("END", ""))
+    out.append(("C", local))
+
+
+_CELLS = frozenset({"td", "th"})
+
+
+def _shown_in_brackets(
+    element: ET.Element, parents: dict[ET.Element, ET.Element]
+) -> bool:
+    """Return True when brackets are printed around a fact, outside its tag.
+
+    The opening bracket sits just before the tag in the same cell. The
+    closing bracket follows the tag, either in the same cell or, in some
+    layouts, alone in the next cell of the same row. Both must be there;
+    a lone bracket is not taken as evidence.
+    """
+    row = element
+    while row in parents and _split_tag(row.tag)[1] != "tr":
+        row = parents[row]
+    out: list[tuple[str, str]] = []
+    _linear(row, element, out)
+    start = next(i for i, (kind, _) in enumerate(out) if kind == "START")
+    end = next(i for i, (kind, _) in enumerate(out) if kind == "END")
+    inner = "".join(text for kind, text in out[start + 1 : end] if kind == "t")
+
+    before = ""
+    for kind, text in reversed(out[:start]):
+        if kind in ("O", "C") and text in _CELLS | {"tr"}:
+            break
+        if kind == "t":
+            before = text + before
+    opens = before.rstrip().endswith("(") or inner.strip().startswith("(")
+    if not opens:
+        return False
+
+    after = ""
+    depth = 0
+    crossed = 0
+    for kind, text in out[end + 1 :]:
+        if kind == "C" and text in _CELLS:
+            depth -= 1
+            if depth < 0:
+                crossed += 1
+                depth = 0
+            continue
+        if kind == "O" and text in _CELLS:
+            depth += 1
+            continue
+        if kind in ("O", "C") and text == "tr":
+            break
+        if kind == "t":
+            after += text
+            # The closing bracket, if it is in the next cell, is the first
+            # thing printed there; stop once that cell has said something.
+            if crossed >= 1 and after.strip():
+                break
+        if crossed > 1:
+            break
+    tail = after.lstrip()
+    return tail.startswith(")") or inner.strip().endswith(")")
 
 
 def _count_scale(concept: str, text: str, scale: str | None) -> str | None:
@@ -392,6 +511,7 @@ def _read_document(root: ET.Element) -> _Document:
     for unit in root.iter(f"{{{XBRLI}}}unit"):
         _read_unit(unit, doc)
     hidden = {id(e) for e in _iter_hidden(root)}
+    parents = {child: parent for parent in root.iter() for child in parent}
     order = 0
     for element in root.iter():
         namespace, local = _split_tag(element.tag)
@@ -414,6 +534,17 @@ def _read_document(root: ET.Element) -> _Document:
                     element.get("sign"),
                 )
             )
+            if (
+                value is not None
+                and value > 0
+                and concept not in BRACKETED_BY_CONVENTION
+                and concept not in COUNT_CONCEPTS
+                and _shown_in_brackets(element, parents)
+            ):
+                # Some filing software prints a negative in brackets placed
+                # outside the tag, "(<ix:nonFraction>14,341</ix:nonFraction>)",
+                # and leaves out sign="-". The brackets are the minus.
+                value = -value
             unit_ref = element.get("unitRef")
             doc.facts.append(
                 Fact(

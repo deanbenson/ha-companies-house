@@ -45,7 +45,8 @@ from .coordinator import (
     _CompanyCoordinator,
 )
 from .ixbrl import MAX_BYTES, Figure, IxbrlError, looks_like_ixbrl, parse_accounts
-from .models import FilingHistoryItem
+from .models import FilingHistoryItem, JsonDict
+from .store import DatasetSnapshot
 
 # The filing history page listed: accounts filings only, newest first.
 ACCOUNTS_HISTORY_ITEMS = 20
@@ -450,6 +451,173 @@ def async_import_accounts_statistics(
         async_add_external_statistics(hass, metadata, rows)
 
 
+# The one-off silent re-read of stored accounts after the sign fix. It waits
+# for the back-fill queue to have started, then reads one document at a time.
+SIGNS_REREAD_DELAY = timedelta(seconds=90)
+# No pause of its own: the client already paces requests, and a real
+# sleep here would hold the test suite, which moves the clock but not time.
+SIGNS_REREAD_GAP = timedelta(0)
+SIGNS_REREAD_RETRY = timedelta(minutes=30)
+
+
+def _corrected_payload(year: AccountsYear, payload: JsonDict) -> JsonDict:
+    """Return a logged accounts read with its figures taken from ``year``.
+
+    The log keeps its date and everything else, so reports list the same
+    accounts on the same day, only with the signs put right.
+    """
+    fresh = year_payload(year)
+    return {
+        **payload,
+        "figures": fresh["figures"],
+        "priors": fresh["priors"],
+        "changes": fresh["changes"],
+        "flags": fresh["flags"],
+    }
+
+
+class AccountsSignsReread:
+    """Read stored accounts again once, quietly, to put lost minus signs right.
+
+    Before the sign fix, a negative printed in brackets outside the tag and
+    without ``sign="-"`` was stored as positive. Every stored year that was
+    read from structured data is fetched and parsed again with the fixed
+    reader. Nothing is announced: no change is logged, no event is fired and
+    no alert goes out, and a risk band that moves because of the corrected
+    figures is stored without a ``risk-changed`` event. The seen filings and
+    the change log dates stay as they are; only the figures, flags and risk
+    rating held for each company are corrected. A company is marked done
+    only when every one of its documents was fetched, so a spent budget or
+    an unreachable document means it is tried again later.
+    """
+
+    def __init__(self, hass: HomeAssistant, entry: CompaniesHouseConfigEntry) -> None:
+        """Initialise with nothing scheduled."""
+        self.hass = hass
+        self.entry = entry
+        self._unsub: CALLBACK_TYPE | None = None
+        self._task: asyncio.Task[None] | None = None
+
+    @property
+    def runtime(self) -> Any:
+        """Return the entry's runtime data."""
+        return self.entry.runtime_data
+
+    def pending(self) -> list[CompanyRuntime]:
+        """Return the companies whose stored accounts are still to be re-read."""
+        done = self.runtime.store.accounts_signs_reread
+        return [
+            c for c in self.runtime.companies.values() if c.company_number not in done
+        ]
+
+    @callback
+    def schedule(self, delay: timedelta = SIGNS_REREAD_DELAY) -> None:
+        """Run the re-read after ``delay``, unless nothing is left to do."""
+        if self._unsub is not None or not self.pending():
+            return
+        self._unsub = async_call_later(self.hass, delay, self._start)
+
+    @callback
+    def _start(self, _now: datetime) -> None:
+        self._unsub = None
+        self._task = self.entry.async_create_background_task(
+            self.hass, self.async_run(), name=f"{DOMAIN} accounts signs re-read"
+        )
+
+    async def async_run(self) -> None:
+        """Re-read every pending company, one document at a time."""
+        retry = False
+        for company in self.pending():
+            try:
+                finished = await self._reread_company(company)
+            except Exception:  # noqa: BLE001 - one company must not stop the rest
+                LOGGER.exception(
+                    "%s: silent accounts re-read failed", company.company_number
+                )
+                finished = False
+            if finished:
+                self.runtime.store.accounts_signs_reread.add(company.company_number)
+                self.runtime.store.save()
+            else:
+                retry = True
+            await asyncio.sleep(SIGNS_REREAD_GAP.total_seconds())
+        if retry and self.pending():
+            self.schedule(SIGNS_REREAD_RETRY)
+
+    async def _reread_company(self, company: CompanyRuntime) -> bool:
+        """Re-read one company's stored accounts. Return True when complete."""
+        coordinator = company.accounts
+        history = coordinator.data
+        if history is None or not history.checked or coordinator.wants_reading:
+            # Nothing stored yet, or a read is still queued: the ordinary
+            # read uses the fixed reader, and this waits until it has landed
+            # so the two never write the same years at once.
+            return (
+                history is not None
+                and history.checked
+                and not coordinator.wants_reading
+            )
+        years = list(history.years)
+        changed = False
+        for index, year in enumerate(years):
+            if not year.is_read or not year.document_id or year.paper_filed:
+                continue
+            fresh = await coordinator._read_year(  # noqa: SLF001
+                year, Priority.SCHEDULED
+            )
+            if not fresh.is_read:
+                return False
+            if fresh.figures != year.figures:
+                changed = True
+            years[index] = fresh
+            await asyncio.sleep(SIGNS_REREAD_GAP.total_seconds())
+        result = AccountsHistory(years=fill_comparatives(years), checked=True)
+        if changed:
+            coordinator.data = result
+            company.state.snapshots[coordinator.snapshot_key] = DatasetSnapshot(
+                fetched_at=coordinator.fetched_at, data=result.to_storage()
+            )
+        # Logged reads get last year's figures alongside, so a later report
+        # writes a move that crosses zero in pounds rather than as a
+        # percentage, even where the stored signs were already right.
+        by_transaction = {y.transaction_id: y for y in result.years}
+        logged_changed = False
+        for change in company.state.changes:
+            if change.get("kind") != "accounts" or change.get("event_type") != "read":
+                continue
+            payload = change.get("payload")
+            if not isinstance(payload, dict):
+                continue
+            logged = by_transaction.get(str(payload.get("transaction_id")))
+            if logged is None or not logged.has_figures:
+                continue
+            corrected = _corrected_payload(logged, payload)
+            if corrected != payload:
+                change["payload"] = corrected
+                logged_changed = True
+        if changed:
+            coordinator._import_statistics(result)  # noqa: SLF001
+            company.recompute_risk(announce=False)
+            coordinator.async_update_listeners()
+        if changed or logged_changed:
+            self.runtime.store.save()
+            LOGGER.debug(
+                "%s: stored accounts figures corrected after the sign fix",
+                company.company_number,
+            )
+        return True
+
+    @callback
+    def async_shutdown(self) -> None:
+        """Cancel anything scheduled."""
+        if self._unsub is not None:
+            self._unsub()
+            self._unsub = None
+        if self._task is not None:
+            self._task.cancel()
+            self._task = None
+
+
 class AccountsBackfill:
     """Reads accounts for the watched companies one at a time.
 
@@ -573,6 +741,7 @@ __all__ = [
     "BACKFILL_START_DELAY",
     "AccountsBackfill",
     "AccountsCoordinator",
+    "AccountsSignsReread",
     "async_import_accounts_statistics",
     "fill_comparatives",
     "merge_filings",
